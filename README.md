@@ -76,7 +76,7 @@ With the default dropout of 0.2, GAT on ESOL did not learn properly (untuned tes
 
 Both models were trained on a random 10,000-pair subset of the 78,836 training pairs (about 13 percent), for 15 epochs, on CPU, with dropout 0.0 and learning rate 0.001. A 20,000-pair, 8-epoch dropout check (`results/tuning_kiba.csv`) preferred dropout 0.0 for both models. Both runs were still improving at the last epoch, and one seed gives no noise estimate, so there is no winner. Published KIBA models reach a concordance index (CI) of roughly 0.86 to 0.89, so these numbers are a reduced-data baseline, not a replication.
 
-![KIBA predicted versus measured score, seed 0](results/figures/kiba_scatter.png)
+![KIBA predicted versus measured score, seed 0](results/figures_white/kiba_scatter.png)
 
 ### Candidate ranking demo (target EGFR, UniProt P00533)
 
