@@ -7,6 +7,14 @@ Authors: Disha Sharma, Kinjal Nigam.
 
 > **Disclaimer:** the ranking in this repository is computational prioritisation for further investigation. It does not establish that any molecule is safe, effective or suitable for clinical use.
 
+## Report
+
+The full two-column report (method, results, ranking demo and limitations) is here:
+[Drug_Discovery_GNN_Report.pdf](report/Drug_Discovery_GNN_Report.pdf).
+The LaTeX source is [report/main.tex](report/main.tex). It expects the four result figures in a `figures/` folder next to it, which are copies of the files in `results/figures/`.
+
+[![Report preview](report/preview.png)](report/Drug_Discovery_GNN_Report.pdf)
+
 ## What this project does
 
 Molecules are converted into graphs (atoms are nodes, bonds are edges) and fed to two graph neural networks:
@@ -126,6 +134,10 @@ drug-discovery-gnn/
 ├── implementationPlan.md
 ├── requirements.txt
 ├── .gitignore
+├── report/
+│   ├── Drug_Discovery_GNN_Report.pdf
+│   ├── main.tex                # LaTeX source (IEEEtran, two columns)
+│   └── preview.png
 ├── notebooks/
 │   └── main.ipynb              # Colab notebook, run top to bottom
 ├── src/
