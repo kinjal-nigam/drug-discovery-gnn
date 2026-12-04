@@ -1,0 +1,2 @@
+dataset,model,seed,hid,heads,drop,lr,params,train_pairs,epochs_run,best_epoch,val_loss,seconds,mse,rmse,mae,ci
+kiba,gcn,100,128,0,0.0,0.001,194881,20000,8,8,0.7299826250022342,3752.5,0.4973708689212799,0.7052452544478977,0.4997745454311371,0.7107439243464805
