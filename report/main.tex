@@ -1,0 +1,546 @@
+% Drug Discovery Using Graph Neural Networks: two-column report
+% note to self: needs a figures/ folder with esol_scatter.png, bbbp_roc_confusion.png,
+% loss_curves.png, kiba_scatter.png (the ranking chart is drawn in pgfplots, no PNG)
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{cite}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{figures/}}
+
+% note to self: shared TikZ styles, blue = molecule branch, teal = protein branch, orange = ranking
+\tikzset{
+  box/.style={draw=blue!60!black, rounded corners=2pt, fill=blue!8, minimum width=1.9cm,
+              minimum height=0.8cm, align=center, font=\scriptsize, inner sep=2pt},
+  pbox/.style={box, draw=teal!60!black, fill=teal!12},
+  rbox/.style={box, draw=orange!70!black, fill=orange!12},
+  arr/.style={-{Stealth[length=1.6mm]}, thick},
+  lab/.style={font=\scriptsize\bfseries, anchor=south west}
+}
+
+\begin{document}
+
+\title{Drug Discovery Using Graph Neural Networks:\\
+Molecular Property Prediction and Drug--Target Affinity Estimation}
+
+\author{\IEEEauthorblockN{Disha Sharma and Kinjal Nigam}
+\IEEEauthorblockA{B.Tech Computer Science and Engineering (Artificial Intelligence)\\
+Gautam Buddha University}}
+
+\maketitle
+
+\begin{abstract}
+We represent molecules as graphs and compare two graph neural networks, a graph convolutional
+network (GCN) and a graph attention network (GAT), on three tasks: aqueous solubility regression
+(ESOL), blood--brain barrier classification (BBBP) and drug--target affinity regression (KIBA).
+Property models are evaluated on scaffold splits with three random seeds. On ESOL, GAT reaches an
+RMSE of $1.056\pm0.031$ against $1.099\pm0.038$ for GCN, a borderline gap; on BBBP the ROC-AUC
+gap ($0.698$ against $0.677$) lies within seed noise. A shared dropout setting made GAT fail on
+ESOL until both models were tuned with the same small grid. For KIBA, both models were trained
+on a 10{,}000-pair subset on CPU and reach a concordance index of about $0.71$, well below
+published results, so we treat them as a reduced-data baseline. Finally, we rank twelve
+candidate molecules for EGFR with a weighted score, with applicability-domain flags and a
+weight-sensitivity analysis. The ranking depends strongly on the weights and is a demonstration,
+not a validated screen.
+\end{abstract}
+
+\begin{IEEEkeywords}
+graph neural networks, molecular property prediction, drug--target affinity, GCN, GAT, scaffold split
+\end{IEEEkeywords}
+
+%------------------------------------------------------------------
+\section{Introduction}
+Experimental screening of drug candidates is slow and expensive, so computational models are
+used to prioritise compounds before laboratory follow-up. A molecule is naturally a graph:
+atoms are nodes and bonds are edges. Graph neural networks (GNNs) learn directly from this
+structure instead of from a fixed string or fingerprint.
+
+This project studies one question: \emph{can an attention-based GNN (GAT) learn better molecular
+representations than a graph convolutional network (GCN) under equivalent conditions?} We test it on
+two property-prediction tasks and one drug--target affinity task, and we add a small candidate
+ranking demonstration. Our contributions are:
+\begin{itemize}
+\item a shared pipeline that gives GCN and GAT identical data, splits, readout, optimiser and tuning budget;
+\item a three-seed comparison on ESOL and BBBP that reports gaps against seed-to-seed noise;
+\item a documented account of how a dropout setting invalidated an early GAT result;
+\item a KIBA baseline trained on a subset, and a ranking demo with applicability-domain flags
+and a weight-sensitivity check.
+\end{itemize}
+
+%------------------------------------------------------------------
+\section{Related Work}
+GCNs aggregate neighbour features with fixed, degree-normalised weights~\cite{kipf}. GATs learn
+attention coefficients over neighbours~\cite{velickovic}. MoleculeNet collects standard molecular
+benchmarks, including ESOL and BBBP~\cite{wu}. For affinity prediction, DeepDTA combines
+convolutional encoders for drug strings and protein sequences~\cite{ozturk}, and GraphDTA replaces
+the drug encoder with a GNN~\cite{nguyen}; both report concordance indices of roughly $0.86$ to
+$0.89$ on KIBA. Our drug--target model follows the GraphDTA design.
+
+%------------------------------------------------------------------
+\section{Data and Preprocessing}
+\subsection{Datasets}
+Table~\ref{tab:data} summarises the datasets. ESOL contains measured log solubility
+(mol/L)~\cite{delaney}. BBBP labels whether a compound penetrates the blood--brain
+barrier~\cite{martins}; about 76\% of its molecules are positive. KIBA provides a combined
+bioactivity score for drug--protein pairs~\cite{tang}. We verified that, in the version used, a
+\emph{higher} KIBA score means stronger binding (staurosporine, a known strong binder, scores
+well above the mean).
+
+\begin{table}[!t]
+\caption{Datasets and splits (train/validation/test).}
+\label{tab:data}
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{llrrl}
+\toprule
+Dataset & Task & Raw & Clean & Split \\
+\midrule
+ESOL & Regression & 1{,}128 & 1{,}117 & 893/112/112 \\
+BBBP & Classification & 2{,}050 & 1{,}966 & 1572/197/197 \\
+KIBA & Regression & 118{,}254 & 118{,}254 & 78836/19709/19709 \\
+\bottomrule
+\end{tabular}
+
+\vspace{1mm}\footnotesize KIBA counts are drug--protein pairs (2{,}111 drugs, 229 proteins).
+\end{table}
+
+\subsection{Cleaning and graph construction}
+We parse each SMILES with RDKit~\cite{rdkit}, keep the largest fragment, drop invalid SMILES (11 in
+BBBP) and remove duplicates after standardisation (11 in ESOL, 73 in BBBP). Each atom becomes a
+node with 30 features: one-hot atomic number, degree, formal charge and hybridisation, plus
+aromaticity, hydrogen count and ring membership. Each bond has three features (bond order,
+conjugation, ring membership). Edge features are computed and stored, but the GCN and GAT layers
+used here do not consume them. Fig.~\ref{fig:graph} shows the construction for ethanol.
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[atom/.style={circle,draw,minimum size=6mm,inner sep=0,font=\small}]
+\node[atom] (c1) at (0,0) {C};
+\node[atom] (c2) at (1.2,0) {C};
+\node[atom,fill=red!15] (o) at (2.4,0) {O};
+\draw (c1)--(c2)--(o);
+\node[font=\scriptsize] at (1.2,0.85) {SMILES: \texttt{CCO}};
+\node[font=\scriptsize] at (0,-0.7) {$\mathbf{x}_1\in\mathbb{R}^{30}$};
+\node[font=\scriptsize] at (1.2,-0.7) {$\mathbf{x}_2$};
+\node[font=\scriptsize] at (2.4,-0.7) {$\mathbf{x}_3$};
+\node[font=\small] at (5.8,0) {$\mathbf{A}=\begin{pmatrix}0&1&0\\1&0&1\\0&1&0\end{pmatrix}$};
+\end{tikzpicture}
+\caption{From SMILES to graph $G=(V,E,\mathbf{X},\mathbf{A})$ for ethanol: atoms are nodes with
+feature vectors, bonds are edges.}
+\label{fig:graph}
+\end{figure}
+
+\subsection{Splits}
+ESOL and BBBP use a deterministic 80/10/10 Murcko scaffold split~\cite{bemis}: molecules sharing a
+scaffold stay in the same subset, so test molecules come from frameworks unseen in training.
+KIBA uses the DeepDTA setting-1 split~\cite{ozturk}, a random split of pairs, so the same drugs
+and proteins appear in training and test. This measures warm-start performance only. Regression
+targets are standardised with training-set statistics, and proteins are tokenised by amino acid
+(25-letter vocabulary, length 1{,}000, padded or truncated).
+
+%------------------------------------------------------------------
+\section{Methods}
+\subsection{Pipeline overview}
+Fig.~\ref{fig:pipeline} shows the three branches: property prediction, drug--target affinity
+prediction and candidate ranking.
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}[node distance=0.5cm]
+% Branch A: property prediction
+\node[box] (a1) {SMILES};
+\node[box, right=of a1] (a2) {RDKit\\cleaning};
+\node[box, right=of a2] (a3) {Molecular\\graph};
+\node[box, right=of a3] (a4) {GCN or GAT\\encoder};
+\node[box, right=of a4] (a5) {Mean + max\\pooling};
+\node[box, right=of a5] (a6) {Prediction\\head};
+\node[box, right=of a6] (a7) {ESOL, BBBP\\outputs};
+\foreach \s/\t in {a1/a2,a2/a3,a3/a4,a4/a5,a5/a6,a6/a7} \draw[arr] (\s)--(\t);
+\node[lab] at ([yshift=2mm]a1.north west) {Branch A: molecular property prediction};
+% Branch B: drug-target affinity
+\node[box, below=1.2cm of a1] (d1) {Drug\\SMILES};
+\node[box, right=of d1] (d2) {Molecular\\graph};
+\node[box, right=of d2] (d3) {GCN or GAT\\encoder};
+\node[box, right=of d3] (d4) {Mean + max\\pooling};
+\node[pbox, below=0.45cm of d1] (p1) {Protein\\sequence};
+\node[pbox, right=of p1] (p2) {Amino-acid\\tokens};
+\node[pbox, right=of p2] (p3) {Embedding};
+\node[pbox, right=of p3] (p4) {3 Conv1D +\\max pool};
+\node[box, fill=gray!15, right=1.0cm of p4, yshift=0.65cm] (cat) {Concatenate\\$[\mathbf{z}_d\,\|\,\mathbf{z}_p]$};
+\node[box, right=of cat] (fc) {Dense\\layers};
+\node[box, right=of fc] (aff) {Affinity\\(KIBA score)};
+\foreach \s/\t in {d1/d2,d2/d3,d3/d4,p1/p2,p2/p3,p3/p4,cat/fc,fc/aff} \draw[arr] (\s)--(\t);
+\draw[arr] (d4.east) -| (cat.north);
+\draw[arr] (p4.east) -| (cat.south);
+\node[lab] at ([yshift=2mm]d1.north west) {Branch B: drug--target affinity prediction};
+% Branch C: ranking
+\node[rbox, below=1.2cm of p1] (r1) {Model\\predictions};
+\node[rbox, right=of r1] (r2) {Lipinski and\\domain flags};
+\node[rbox, right=of r2] (r3) {Min--max\\normalisation};
+\node[rbox, right=of r3] (r4) {Weighted\\score};
+\node[rbox, right=of r4] (r5) {Ranked\\candidates};
+\foreach \s/\t in {r1/r2,r2/r3,r3/r4,r4/r5} \draw[arr] (\s)--(\t);
+\node[lab] at ([yshift=2mm]r1.north west) {Branch C: candidate ranking (demonstration)};
+\end{tikzpicture}
+\caption{Overall pipeline. Blue: molecular graph branch. Teal: protein sequence branch.
+Orange: ranking demonstration.}
+\label{fig:pipeline}
+\end{figure*}
+
+\subsection{GCN and GAT encoders}
+Both encoders use two message-passing layers with hidden width 128. A GCN layer computes
+\begin{equation}
+\mathbf{H}^{(l+1)}=\mathrm{ReLU}\!\left(\tilde{\mathbf{D}}^{-1/2}\tilde{\mathbf{A}}\tilde{\mathbf{D}}^{-1/2}\mathbf{H}^{(l)}\mathbf{W}^{(l)}\right),
+\end{equation}
+with $\tilde{\mathbf{A}}=\mathbf{A}+\mathbf{I}$. A GAT layer replaces the fixed weights by attention:
+\begin{align}
+e_{ij}&=\mathrm{LeakyReLU}\!\left(\mathbf{a}^{\top}[\mathbf{W}\mathbf{h}_i\,\|\,\mathbf{W}\mathbf{h}_j]\right),\\
+\alpha_{ij}&=\frac{\exp(e_{ij})}{\sum_{k\in\mathcal{N}(i)}\exp(e_{ik})},\\
+\mathbf{h}_i'&=\big\Vert_{m=1}^{4}\,\mathrm{ELU}\!\Big(\sum_{j\in\mathcal{N}(i)}\alpha^{m}_{ij}\mathbf{W}^{m}\mathbf{h}_j\Big).
+\end{align}
+Each of the four heads has 32 channels, so the concatenated width (128) matches the GCN. Fig.~\ref{fig:agg}
+contrasts the two aggregation rules. Graph embeddings concatenate mean and max pooling,
+$\mathbf{h}_G=[\mathrm{mean}_i\mathbf{h}_i\,\|\,\max_i\mathbf{h}_i]\in\mathbb{R}^{256}$.
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[n/.style={circle,draw,minimum size=5mm,inner sep=0,font=\scriptsize},
+                    e/.style={-{Stealth[length=1.4mm]}}]
+\begin{scope}
+\node[n,fill=blue!15] (i) at (0,0) {$i$};
+\node[n] (j1) at (-1.3,0.9) {$j_1$};
+\node[n] (j2) at (-1.3,-0.9) {$j_2$};
+\node[n] (j3) at (1.2,0.9) {$j_3$};
+\draw[e,thick] (j1)--(i); \draw[e,thick] (j2)--(i); \draw[e,thick] (j3)--(i);
+\node[font=\tiny] at (-0.95,0.15) {$c_{ij}$};
+\node[font=\scriptsize,align=center] at (0,-1.55) {GCN: fixed\\$c_{ij}=1/\sqrt{d_id_j}$};
+\end{scope}
+\begin{scope}[xshift=4.6cm]
+\node[n,fill=orange!20] (i2) at (0,0) {$i$};
+\node[n] (k1) at (-1.3,0.9) {$j_1$};
+\node[n] (k2) at (-1.3,-0.9) {$j_2$};
+\node[n] (k3) at (1.2,0.9) {$j_3$};
+\draw[e,line width=2.2pt] (k1)--(i2);
+\draw[e,line width=0.6pt] (k2)--(i2);
+\draw[e,line width=1.3pt] (k3)--(i2);
+\node[font=\scriptsize,align=center] at (0,-1.55) {GAT: learned\\attention $\alpha_{ij}$};
+\end{scope}
+\end{tikzpicture}
+\caption{Neighbour aggregation. A GCN weights neighbours by fixed degree terms; a GAT learns
+a weight for each neighbour (line width indicates $\alpha_{ij}$).}
+\label{fig:agg}
+\end{figure}
+
+\subsection{Heads and drug--target model}
+The property head is Linear(256,128)--ReLU--Dropout--Linear(128,1). For affinity, the protein encoder
+is an embedding (64 dimensions) followed by three Conv1D layers (kernel 8; 32, 64 and 96 channels) and
+global max pooling, giving $\mathbf{z}_p\in\mathbb{R}^{96}$. With $\mathbf{z}_d=\mathbf{h}_G$, the head is
+Linear(352,256)--ReLU--Dropout--Linear(256,1). Parameter counts are 53{,}505 (GCN) and 54{,}017 (GAT)
+for property models, and 194{,}881 and 195{,}393 for drug--target models.
+
+\subsection{Training and tuning}
+We use PyTorch and PyTorch Geometric~\cite{fey}, Adam~\cite{kingma} with learning rate $10^{-3}$ unless
+tuned, weight decay $10^{-5}$, batch size 64 (property) and 256 (KIBA), and early stopping on validation
+loss with best-weight restoration. ESOL and KIBA minimise mean squared error on standardised targets. BBBP
+minimises binary cross-entropy with a positive-class weight $N_\text{neg}/N_\text{pos}$. KIBA also uses
+ReduceLROnPlateau. Property models use seeds 0, 1 and 2.
+
+Both architectures receive the same grid: dropout $\in\{0,0.1,0.2\}$ and learning rate
+$\in\{10^{-3},3\cdot10^{-3}\}$, evaluated with a separate seed (100) and selected on validation loss
+only. A difference between models is called meaningful only if it exceeds the larger seed standard
+deviation; otherwise we report no clear difference.
+
+\subsection{Metrics}
+ESOL: MAE, RMSE and $R^2$. BBBP: accuracy, precision, recall, F1 and ROC-AUC at threshold 0.5.
+KIBA: MSE, RMSE, MAE and the concordance index
+\begin{equation}
+\mathrm{CI}=\frac{1}{Z}\sum_{y_i>y_j}h(\hat{y}_i-\hat{y}_j),
+\end{equation}
+where $h(u)=1$ for $u>0$, $0.5$ for $u=0$ and $0$ otherwise, and $Z$ counts the compared pairs.
+
+\subsection{Candidate ranking}
+For EGFR (UniProt P00533) we scored twelve molecules (seven known kinase inhibitors, five other
+molecules) with the seed-0 GAT models. Predicted affinity $a$ and solubility $s$ are min--max normalised over
+the candidate set, and the score is
+\begin{equation}
+\text{score}=w_a\,\tilde a+w_s\,\tilde s,\qquad w_a+w_s=1.
+\end{equation}
+The BBB term is off and no toxicity model exists, so those terms are dropped. For each molecule we
+compute Lipinski rule-of-five violations~\cite{lipinski} and the maximum Tanimoto similarity of its Morgan
+fingerprint (radius 2, 2048 bits)~\cite{rogers} to each model's dataset; a molecule below 0.3 is flagged
+as outside that model's domain. Because there is no ground truth, we check weight sensitivity
+(Spearman correlation and top-3 overlap against the 0.5/0.5 ranking) and a sanity condition: known kinase
+inhibitors should not rank at the bottom.
+
+%------------------------------------------------------------------
+\section{Results}
+\subsection{Property prediction}
+Tables~\ref{tab:esol} and~\ref{tab:bbbp} give means and standard deviations over three seeds
+(Figs.~\ref{fig:esol} and~\ref{fig:bbbp} show seed 0). On ESOL, GAT is ahead on every metric, but the
+RMSE gap (0.043) is only slightly above the seed noise (0.038), so we call it borderline. On BBBP the ROC-AUC
+gap (0.021) is smaller than the seed noise (0.026): no clear difference. On seed 0 alone the ESOL
+ordering reverses (RMSE 1.06 for GCN, 1.07 for GAT), a reminder that single runs are unreliable.
+
+\begin{table}[!t]
+\caption{ESOL test results (scaffold split, mean $\pm$ std over 3 seeds).}
+\label{tab:esol}
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccc}
+\toprule
+Model & MAE & RMSE & $R^2$ \\
+\midrule
+GCN & $0.838\pm0.035$ & $1.099\pm0.038$ & $0.732\pm0.019$ \\
+GAT & $0.805\pm0.033$ & $1.056\pm0.031$ & $0.752\pm0.014$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table*}[!t]
+\caption{BBBP test results (scaffold split, mean $\pm$ std over 3 seeds).}
+\label{tab:bbbp}
+\centering\small
+\begin{tabular}{lccccc}
+\toprule
+Model & Accuracy & Precision & Recall & F1 & ROC-AUC \\
+\midrule
+GCN & $0.645\pm0.030$ & $0.641\pm0.021$ & $0.728\pm0.051$ & $0.681\pm0.034$ & $0.677\pm0.026$ \\
+GAT & $0.657\pm0.030$ & $0.655\pm0.032$ & $0.728\pm0.010$ & $0.689\pm0.021$ & $0.698\pm0.017$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.62\textwidth]{esol_scatter.png}
+\caption{ESOL measured versus predicted log solubility on the test set (seed 0). The dashed line is
+the identity.}
+\label{fig:esol}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{bbbp_roc_confusion.png}
+\caption{BBBP ROC curves and confusion matrices on the test set (seed 0).}
+\label{fig:bbbp}
+\end{figure*}
+
+\subsection{Effect of tuning}
+With the default dropout of 0.2, GAT on ESOL did not learn properly: its best epoch was epoch 1 in all three
+seeds and $R^2$ was negative. Training loss fell normally, but validation loss was unstable (for example
+1.22 to 1.26 at dropout 0.1 and 0.2, against 0.25 at dropout 0). Table~\ref{tab:tune} lists the selected
+settings, and Table~\ref{tab:before} shows the change. The untuned gap between GCN and GAT was therefore a
+property of the shared hyperparameters, not of the architectures. We suspect that dropout interacts badly with
+attention and max-pool readout in this setup, but we did not test this.
+
+\begin{table}[!t]
+\caption{Selected settings (equal grid for both models, chosen on validation loss).}
+\label{tab:tune}
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llccc}
+\toprule
+Dataset & Model & Dropout & LR & Val.\ loss \\
+\midrule
+ESOL & GCN & 0.0 & $3\cdot10^{-3}$ & 0.2504 \\
+ESOL & GAT & 0.0 & $3\cdot10^{-3}$ & 0.2467 \\
+BBBP & GCN & 0.2 & $3\cdot10^{-3}$ & 0.1481 \\
+BBBP & GAT & 0.0 & $10^{-3}$ & 0.1517 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]
+\caption{ESOL test RMSE before and after tuning (mean $\pm$ std, 3 seeds).}
+\label{tab:before}
+\centering\small
+\begin{tabular}{lcc}
+\toprule
+Model & Untuned (dropout 0.2) & Tuned \\
+\midrule
+GCN & $1.565\pm0.152$ & $1.099\pm0.038$ \\
+GAT & $2.296\pm0.190$ & $1.056\pm0.031$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{loss_curves.png}
+\caption{Training (solid) and validation (dashed) loss for ESOL, BBBP and KIBA (seed 0).
+Training loss ends far below validation loss on ESOL and BBBP, so the models overfit
+these small datasets; BBBP validation loss is noisy.}
+\label{fig:loss}
+\end{figure*}
+
+\subsection{Drug--target affinity on KIBA}
+Training on all 78{,}836 pairs on CPU was too slow for the time available (about 4{,}400 s for 15 epochs on only
+10{,}000 pairs). We therefore chose dropout with a short check (20{,}000 pairs, 8 epochs, seed 100;
+Table~\ref{tab:kibadrop}) and trained the final models on a random 10{,}000-pair subset for 15 epochs
+(Table~\ref{tab:kiba}). Dropout 0.0 won for both models, and GAT at dropout 0.2 was unstable again.
+GAT has slightly lower error and a slightly higher CI, but with one seed we cannot separate this from noise. Both
+runs were still improving at epoch 15. Predictions are compressed towards the mean (about 9.5 to 13.6 against
+measured scores of 6.1 to 16.1, Fig.~\ref{fig:kiba}), and the CI of about $0.71$ is far below the $0.86$ to $0.89$
+reported for full-data models~\cite{ozturk,nguyen}. We read these results as a reduced-data baseline.
+
+\begin{table}[!t]
+\caption{KIBA dropout check (20k pairs, 8 epochs): best validation loss on standardised targets.}
+\label{tab:kibadrop}
+\centering\small
+\begin{tabular}{lcc}
+\toprule
+Model & Dropout 0.0 & Dropout 0.2 \\
+\midrule
+GCN+CNN & 0.730 & 0.814 \\
+GAT+CNN & 0.692 & 0.943 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]
+\caption{KIBA test results (19{,}709 pairs, seed 0, 10{,}000 training pairs).}
+\label{tab:kiba}
+\centering\small
+\begin{tabular}{lcccc}
+\toprule
+Model & MSE & RMSE & MAE & CI \\
+\midrule
+GCN+CNN & 0.510 & 0.714 & 0.502 & 0.706 \\
+GAT+CNN & 0.491 & 0.701 & 0.485 & 0.711 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.62\textwidth]{kiba_scatter.png}
+\caption{KIBA predicted versus measured score on the test set (seed 0). The dashed line is the identity.}
+\label{fig:kiba}
+\end{figure*}
+
+\subsection{Candidate ranking}
+Table~\ref{tab:rank} and Fig.~\ref{fig:rank} show the ranking at $w_a=0.7$, $w_s=0.3$. Table~\ref{tab:sens}
+shows the weight sensitivity. With affinity alone, six of the seven kinase inhibitors rank above every other molecule
+(gefitinib sits just below aspirin by 0.02 in predicted affinity), so the affinity model separates the two groups
+coarsely. With a solubility weight of 0.5 or higher, small soluble molecules such as aspirin move to the top. The
+ranking is therefore unstable: the top three change between $w_a=0.5$ and $w_a=0.7$ (Spearman 0.66, top-3 overlap 1).
+
+The $0.7/0.3$ weights are illustrative and were chosen after seeing the sanity check, so they are not validated.
+Sorafenib and aspirin tie at 0.76, and gefitinib, a known EGFR inhibitor, ranks tenth of twelve. Six of the seven
+kinase inhibitors lie outside the ESOL domain, so their solubility predictions are unreliable. Ibuprofen lies outside
+the KIBA domain. Sunitinib is part of the KIBA data, and caffeine and paracetamol are part of the ESOL and BBBP
+data, so those molecules are not held-out checks.
+
+\begin{table}[!t]
+\caption{Candidate ranking for EGFR ($w_a=0.7$, $w_s=0.3$). Aff.: predicted KIBA score. Sol.: predicted
+log solubility. Lip.: Lipinski violations. OOD: outside ESOL domain.}
+\label{tab:rank}
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{rlrrcrr}
+\toprule
+\# & Molecule & Aff. & Sol. & Lip. & OOD & Score \\
+\midrule
+1 & dasatinib & 12.10 & $-3.44$ & 0 & yes & 0.88 \\
+2 & erlotinib & 11.90 & $-3.86$ & 0 & yes & 0.78 \\
+3 & sorafenib & 12.01 & $-4.95$ & 1 & no & 0.76 \\
+4 & aspirin & 11.53 & $-1.59$ & 0 & no & 0.76 \\
+5 & imatinib & 11.89 & $-4.25$ & 0 & yes & 0.75 \\
+6 & paracetamol & 11.42 & $-1.39$ & 0 & no & 0.73 \\
+7 & lapatinib & 11.97 & $-6.69$ & 2 & yes & 0.65 \\
+8 & sunitinib & 11.90 & $-6.59$ & 0 & yes & 0.63 \\
+9 & caffeine & 11.10 & $-1.35$ & 0 & no & 0.60 \\
+10 & gefitinib & 11.55 & $-5.05$ & 0 & yes & 0.57 \\
+11 & ibuprofen & 11.14 & $-3.22$ & 0 & no & 0.51 \\
+12 & palmitic acid & 10.36 & $-5.58$ & 1 & no & 0.06 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[xbar, width=\columnwidth, height=7.4cm, bar width=5pt, xmin=0, xmax=1.05,
+  xlabel={Score ($0.7\,\tilde a+0.3\,\tilde s$)}, y dir=reverse, ytick=data,
+  symbolic y coords={dasatinib,erlotinib,sorafenib,aspirin,imatinib,paracetamol,lapatinib,sunitinib,caffeine,gefitinib,ibuprofen,palmitic acid},
+  yticklabel style={font=\scriptsize}, xticklabel style={font=\scriptsize},
+  nodes near coords, nodes near coords style={font=\tiny}, enlarge y limits=0.05,
+  legend style={font=\scriptsize, at={(0.98,0.05)}, anchor=south east}]
+\addplot[fill=blue!70, draw=none] coordinates {(0.88,dasatinib) (0.78,erlotinib) (0.76,sorafenib) (0.75,imatinib) (0.65,lapatinib) (0.63,sunitinib) (0.57,gefitinib)};
+\addplot[fill=gray!60, draw=none] coordinates {(0.76,aspirin) (0.73,paracetamol) (0.60,caffeine) (0.51,ibuprofen) (0.06,palmitic acid)};
+\legend{Known kinase drug, Other molecule}
+\end{axis}
+\end{tikzpicture}
+\caption{Ranking of twelve candidates for EGFR.}
+\label{fig:rank}
+\end{figure}
+
+\begin{table}[!t]
+\caption{Weight sensitivity. Rank corr.: Spearman correlation against the 0.5 ranking.}
+\label{tab:sens}
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{llc}
+\toprule
+$w_a$ & Top 3 & Rank corr. \\
+\midrule
+0.3 & aspirin, caffeine, paracetamol & 0.94 \\
+0.5 & aspirin, dasatinib, paracetamol & 1.00 \\
+0.7 & dasatinib, erlotinib, sorafenib & 0.66 \\
+0.9 & dasatinib, erlotinib, sorafenib & 0.34 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%------------------------------------------------------------------
+\section{Discussion and Limitations}
+GAT achieved slightly better average metrics on ESOL and BBBP, but the gaps are modest relative to seed variation, and no
+definitive architectural winner can be established with three seeds. Hyperparameters mattered more than the architecture:
+the largest effect in the study was the change in GAT's ESOL RMSE from 2.296 to 1.056 after tuning. Other limitations are:
+\begin{itemize}
+\item small scaffold-split test sets (112 ESOL and 197 BBBP molecules);
+\item KIBA used a 10{,}000-pair subset, one seed and a warm-start split, so its results are neither a full-data baseline nor
+evidence of generalisation to new drugs or proteins;
+\item edge features are not used by the current layers;
+\item the ranking has twelve molecules, one target, no ground truth and illustrative weights, and most kinase
+inhibitors are outside the ESOL training domain;
+\item the explanation for GAT's dropout sensitivity is a hypothesis.
+\end{itemize}
+
+%------------------------------------------------------------------
+\section{Conclusion and Future Work}
+We built a shared GCN and GAT pipeline for molecular property prediction and drug--target affinity, and compared the two
+architectures under equal conditions. GAT is slightly ahead on average after equal tuning, but the differences are
+within or close to seed noise. The KIBA models are a reduced-data baseline, and the ranking is a demonstration of
+the pipeline, not a validated screen. Future work includes full KIBA training with several seeds, an edge-aware GNN,
+attention visualisation with an atom-masking check, a cold-drug KIBA split, and a ranking evaluated against known
+bioactivity data.
+
+\textbf{Disclaimer.} Computational predictions support prioritisation only. They do not establish drug safety, clinical
+efficacy or suitability.
+
+\begin{thebibliography}{99}
+\bibitem{kipf} T.~N. Kipf and M.~Welling, ``Semi-supervised classification with graph convolutional networks,'' in \emph{Proc. ICLR}, 2017.
+\bibitem{velickovic} P.~Veli\v{c}kovi\'{c} \emph{et al.}, ``Graph attention networks,'' in \emph{Proc. ICLR}, 2018.
+\bibitem{wu} Z.~Wu \emph{et al.}, ``MoleculeNet: a benchmark for molecular machine learning,'' \emph{Chem. Sci.}, vol.~9, pp.~513--530, 2018.
+\bibitem{ozturk} H.~{\"O}zt{\"u}rk, A.~{\"O}zg{\"u}r, and E.~Ozkirimli, ``DeepDTA: deep drug--target binding affinity prediction,'' \emph{Bioinformatics}, vol.~34, no.~17, pp.~i821--i829, 2018.
+\bibitem{nguyen} T.~Nguyen \emph{et al.}, ``GraphDTA: predicting drug--target binding affinity with graph neural networks,'' \emph{Bioinformatics}, vol.~37, no.~8, pp.~1140--1147, 2021.
+\bibitem{delaney} J.~S. Delaney, ``ESOL: estimating aqueous solubility directly from molecular structure,'' \emph{J. Chem. Inf. Comput. Sci.}, vol.~44, no.~3, pp.~1000--1005, 2004.
+\bibitem{martins} I.~F. Martins \emph{et al.}, ``A Bayesian approach to in silico blood-brain barrier penetration modeling,'' \emph{J. Chem. Inf. Model.}, vol.~52, no.~6, pp.~1686--1697, 2012.
+\bibitem{tang} J.~Tang \emph{et al.}, ``Making sense of large-scale kinase inhibitor bioactivity data sets,'' \emph{J. Chem. Inf. Model.}, vol.~54, no.~3, pp.~735--743, 2014.
+\bibitem{bemis} G.~W. Bemis and M.~A. Murcko, ``The properties of known drugs. 1. Molecular frameworks,'' \emph{J. Med. Chem.}, vol.~39, no.~15, pp.~2887--2893, 1996.
+\bibitem{rdkit} G.~Landrum, ``RDKit: open-source cheminformatics software,'' \url{https://www.rdkit.org}.
+\bibitem{fey} M.~Fey and J.~E. Lenssen, ``Fast graph representation learning with PyTorch Geometric,'' in \emph{ICLR Workshop on Representation Learning on Graphs and Manifolds}, 2019.
+\bibitem{kingma} D.~P. Kingma and J.~Ba, ``Adam: a method for stochastic optimization,'' in \emph{Proc. ICLR}, 2015.
+\bibitem{lipinski} C.~A. Lipinski \emph{et al.}, ``Experimental and computational approaches to estimate solubility and permeability in drug discovery and development settings,'' \emph{Adv. Drug Deliv. Rev.}, vol.~23, pp.~3--25, 1997.
+\bibitem{rogers} D.~Rogers and M.~Hahn, ``Extended-connectivity fingerprints,'' \emph{J. Chem. Inf. Model.}, vol.~50, no.~5, pp.~742--754, 2010.
+\end{thebibliography}
+
+\end{document}
